@@ -1,6 +1,7 @@
 import type {
   ConnectedFolder,
   DriveFileRaw,
+  FolderDiagnostic,
   IndexProgress,
   MediaItem,
   SharedFolderCandidate,
@@ -9,6 +10,10 @@ import { normalizeDriveFile, resizeDriveThumbnailUrl } from '../utils/galleryLog
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
+const SHORTCUT_MIME = 'application/vnd.google-apps.shortcut';
+
+const FILE_FIELDS =
+  'id,name,mimeType,createdTime,modifiedTime,size,thumbnailLink,webViewLink,webContentLink,driveId,resourceKey,owners(displayName,emailAddress),imageMediaMetadata(width,height,time,cameraMake,cameraModel,exposureTime,aperture,focalLength,isoSpeed),videoMediaMetadata(width,height,durationMillis),shortcutDetails(targetId,targetMimeType)';
 
 export class DriveAuthError extends Error {
   constructor(message = 'Your Google sign-in session expired. Please sign in again.') {
@@ -26,9 +31,28 @@ export class DriveRequestError extends Error {
   }
 }
 
-async function driveFetchJson<T>(url: string, accessToken: string, signal?: AbortSignal): Promise<T> {
+function buildResourceKeyHeader(pairs: Array<{ id: string; resourceKey?: string }>): string | null {
+  const entries = pairs
+    .filter((p) => Boolean(p.resourceKey))
+    .map((p) => `${p.id}/${p.resourceKey}`);
+  return entries.length > 0 ? entries.join(',') : null;
+}
+
+async function driveFetchJson<T>(
+  url: string,
+  accessToken: string,
+  signal?: AbortSignal,
+  resourceKeyHeader?: string | null,
+): Promise<T> {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${accessToken}`,
+  };
+  if (resourceKeyHeader) {
+    headers['X-Goog-Drive-Resource-Keys'] = resourceKeyHeader;
+  }
+
   const response = await fetch(url, {
-    headers: { Authorization: `Bearer ${accessToken}` },
+    headers,
     signal,
   });
 
@@ -53,26 +77,69 @@ async function driveFetchJson<T>(url: string, accessToken: string, signal?: Abor
 }
 
 /**
- * Fetches metadata (id, name) for a specific Google Drive folder.
+ * Fetches metadata for a specific Google Drive folder, resolving shortcuts automatically.
  */
 export async function fetchFolderMetadata(
   accessToken: string,
   folderId: string,
   signal?: AbortSignal,
-): Promise<{ id: string; name: string; isFolder: boolean }> {
+  resourceKey?: string,
+): Promise<{
+  id: string;
+  name: string;
+  isFolder: boolean;
+  driveId?: string;
+  resourceKey?: string;
+  trashed?: boolean;
+  canListChildren?: boolean;
+}> {
+  const rkHeader = buildResourceKeyHeader([{ id: folderId, resourceKey }]);
   const params = new URLSearchParams({
-    fields: 'id,name,mimeType',
+    fields:
+      'id,name,mimeType,driveId,resourceKey,trashed,shortcutDetails(targetId,targetMimeType),capabilities/canListChildren',
     supportsAllDrives: 'true',
   });
-  const data = await driveFetchJson<{ id: string; name: string; mimeType: string }>(
+  const data = await driveFetchJson<DriveFileRaw>(
     `${DRIVE_API_BASE}/files/${encodeURIComponent(folderId)}?${params.toString()}`,
     accessToken,
     signal,
+    rkHeader,
   );
+
+  // Follow folder shortcuts so connected shortcut folders list their real target contents.
+  if (
+    data.mimeType === SHORTCUT_MIME &&
+    data.shortcutDetails?.targetId &&
+    data.shortcutDetails.targetMimeType === FOLDER_MIME
+  ) {
+    const targetParams = new URLSearchParams({
+      fields: 'id,name,mimeType,driveId,resourceKey,trashed,capabilities/canListChildren',
+      supportsAllDrives: 'true',
+    });
+    const target = await driveFetchJson<DriveFileRaw>(
+      `${DRIVE_API_BASE}/files/${encodeURIComponent(data.shortcutDetails.targetId)}?${targetParams.toString()}`,
+      accessToken,
+      signal,
+    );
+    return {
+      id: target.id,
+      name: data.name || target.name,
+      isFolder: target.mimeType === FOLDER_MIME,
+      driveId: target.driveId,
+      resourceKey: target.resourceKey,
+      trashed: target.trashed,
+      canListChildren: target.capabilities?.canListChildren,
+    };
+  }
+
   return {
     id: data.id,
     name: data.name,
     isFolder: data.mimeType === FOLDER_MIME,
+    driveId: data.driveId,
+    resourceKey: data.resourceKey || resourceKey,
+    trashed: data.trashed,
+    canListChildren: data.capabilities?.canListChildren,
   };
 }
 
@@ -93,7 +160,7 @@ export async function listDriveFolderCandidates(
     q: query,
     pageSize: '60',
     orderBy: 'modifiedTime desc',
-    fields: 'files(id,name,modifiedTime,shared,owners(displayName,emailAddress))',
+    fields: 'files(id,name,modifiedTime,shared,resourceKey,driveId,owners(displayName,emailAddress))',
     supportsAllDrives: 'true',
     includeItemsFromAllDrives: 'true',
   });
@@ -109,7 +176,9 @@ export async function listDriveFolderCandidates(
     name: f.name,
     modifiedTime: f.modifiedTime,
     shared: mode === 'shared' ? true : Boolean(f.id),
-    ownerName: f.owners?.[0]?.displayName || f.owners?.[0]?.emailAddress?.split('@')[0] || 'Unknown owner',
+    resourceKey: f.resourceKey,
+    ownerName:
+      f.owners?.[0]?.displayName || f.owners?.[0]?.emailAddress?.split('@')[0] || 'Unknown owner',
   }));
 }
 
@@ -120,6 +189,63 @@ interface QueueEntry {
   rootFolderId: string;
   rootFolderLabel: string;
   depth: number;
+  resourceKey?: string;
+  driveId?: string;
+}
+
+interface ListChildrenResult {
+  files: DriveFileRaw[];
+  incompleteSearch: boolean;
+}
+
+async function listFolderChildrenAllPages(
+  accessToken: string,
+  folderId: string,
+  options: {
+    corpora?: 'drive' | 'allDrives';
+    driveId?: string;
+    resourceKey?: string;
+    signal?: AbortSignal;
+    maxRemaining: number;
+  },
+): Promise<ListChildrenResult> {
+  const collected: DriveFileRaw[] = [];
+  let pageToken: string | undefined;
+  let incompleteSearch = false;
+  const rkHeader = buildResourceKeyHeader([{ id: folderId, resourceKey: options.resourceKey }]);
+
+  do {
+    const params = new URLSearchParams({
+      q: `'${folderId.replace(/'/g, "\\'")}' in parents and trashed=false`,
+      pageSize: '100',
+      fields: `nextPageToken,incompleteSearch,files(${FILE_FIELDS})`,
+      supportsAllDrives: 'true',
+      includeItemsFromAllDrives: 'true',
+    });
+    if (options.corpora === 'drive' && options.driveId) {
+      params.set('corpora', 'drive');
+      params.set('driveId', options.driveId);
+    } else if (options.corpora === 'allDrives') {
+      params.set('corpora', 'allDrives');
+    }
+    if (pageToken) {
+      params.set('pageToken', pageToken);
+    }
+
+    const page = await driveFetchJson<{
+      nextPageToken?: string;
+      incompleteSearch?: boolean;
+      files?: DriveFileRaw[];
+    }>(`${DRIVE_API_BASE}/files?${params.toString()}`, accessToken, options.signal, rkHeader);
+
+    if (page.incompleteSearch) incompleteSearch = true;
+    for (const file of page.files ?? []) {
+      collected.push(file);
+    }
+    pageToken = page.nextPageToken;
+  } while (pageToken && collected.length < options.maxRemaining && !options.signal?.aborted);
+
+  return { files: collected, incompleteSearch };
 }
 
 const MAX_FOLDERS_PER_SYNC = 250;
@@ -127,30 +253,90 @@ const MAX_ITEMS_PER_SYNC = 3000;
 
 /**
  * Walks one or more connected Google Drive folders breadth-first,
- * normalizing all photos and videos into unified MediaItems.
+ * normalizing every non-folder file into unified MediaItems.
  */
 export async function indexConnectedFolders(
   accessToken: string,
   folders: ConnectedFolder[],
   onProgress?: (progress: IndexProgress) => void,
   signal?: AbortSignal,
-): Promise<{ items: MediaItem[]; warnings: string[] }> {
-  const queue: QueueEntry[] = folders.map((f) => ({
-    folderId: f.id,
-    folderName: f.label,
-    relativePath: [],
-    rootFolderId: f.id,
-    rootFolderLabel: f.label,
-    depth: 0,
-  }));
+): Promise<{
+  items: MediaItem[];
+  warnings: string[];
+  foldersScanned: number;
+  folderDiagnostics: FolderDiagnostic[];
+}> {
+  const queue: QueueEntry[] = [];
+  const diagnosticsMap = new Map<string, FolderDiagnostic>();
+  const warnings: string[] = [];
+
+  // Resolve root folder metadata first so shortcuts, Shared Drive IDs, and resourceKeys work.
+  for (const folder of folders) {
+    diagnosticsMap.set(folder.id, {
+      id: folder.id,
+      name: folder.label,
+      fileCount: 0,
+      subfolderCount: 0,
+    });
+
+    try {
+      const meta = await fetchFolderMetadata(accessToken, folder.id, signal, folder.resourceKey);
+      const diag = diagnosticsMap.get(folder.id)!;
+      diag.canListChildren = meta.canListChildren;
+      diag.trashed = meta.trashed;
+
+      if (!meta.isFolder) {
+        diag.error = 'This link points to a single file rather than a folder.';
+        warnings.push(`"${folder.label}" is a single file, not a folder.`);
+        continue;
+      }
+      if (meta.trashed) {
+        diag.error = 'This folder is in Google Drive Trash.';
+        warnings.push(`"${folder.label}" is in Trash.`);
+        continue;
+      }
+      if (meta.canListChildren === false) {
+        diag.error = 'Your signed-in Google account cannot list files inside this folder.';
+        warnings.push(`No permission to list files inside "${folder.label}".`);
+        continue;
+      }
+
+      queue.push({
+        folderId: meta.id,
+        folderName: folder.label,
+        relativePath: [],
+        rootFolderId: folder.id,
+        rootFolderLabel: folder.label,
+        depth: 0,
+        resourceKey: meta.resourceKey,
+        driveId: meta.driveId,
+      });
+    } catch (err) {
+      if (err instanceof DriveAuthError) throw err;
+      if ((err as Error)?.name === 'AbortError') throw err;
+      // Still attempt listing directly in case metadata fetch failed for a non-fatal reason.
+      queue.push({
+        folderId: folder.id,
+        folderName: folder.label,
+        relativePath: [],
+        rootFolderId: folder.id,
+        rootFolderLabel: folder.label,
+        depth: 0,
+        resourceKey: folder.resourceKey,
+      });
+    }
+  }
 
   const visitedFolders = new Set<string>();
   const seenFileIds = new Set<string>();
   const items: MediaItem[] = [];
-  const warnings: string[] = [];
   let foldersScanned = 0;
 
-  while (queue.length > 0 && foldersScanned < MAX_FOLDERS_PER_SYNC && items.length < MAX_ITEMS_PER_SYNC) {
+  while (
+    queue.length > 0 &&
+    foldersScanned < MAX_FOLDERS_PER_SYNC &&
+    items.length < MAX_ITEMS_PER_SYNC
+  ) {
     if (signal?.aborted) break;
     const current = queue.shift()!;
     if (visitedFolders.has(current.folderId)) continue;
@@ -163,61 +349,132 @@ export async function indexConnectedFolders(
       currentFolderName: current.folderName,
     });
 
-    let pageToken: string | undefined;
+    const diag = diagnosticsMap.get(current.rootFolderId);
+
     try {
-      do {
-        const params = new URLSearchParams({
-          q: `'${current.folderId.replace(/'/g, "\\'")}' in parents and trashed=false`,
-          pageSize: '200',
-          fields:
-            'nextPageToken,files(id,name,mimeType,createdTime,modifiedTime,size,thumbnailLink,webViewLink,webContentLink,owners(displayName,emailAddress),imageMediaMetadata(width,height,time,cameraMake,cameraModel,exposureTime,aperture,focalLength,isoSpeed),videoMediaMetadata(width,height,durationMillis))',
-          supportsAllDrives: 'true',
-          includeItemsFromAllDrives: 'true',
-        });
-        if (pageToken) {
-          params.set('pageToken', pageToken);
-        }
+      const maxRemaining = MAX_ITEMS_PER_SYNC - items.length;
+      let listing: ListChildrenResult;
 
-        const page = await driveFetchJson<{ nextPageToken?: string; files?: DriveFileRaw[] }>(
-          `${DRIVE_API_BASE}/files?${params.toString()}`,
-          accessToken,
+      if (current.driveId) {
+        listing = await listFolderChildrenAllPages(accessToken, current.folderId, {
+          corpora: 'drive',
+          driveId: current.driveId,
+          resourceKey: current.resourceKey,
           signal,
-        );
+          maxRemaining,
+        });
+      } else {
+        // Default user+shared corpus first (more reliable & avoids allDrives incompleteSearch).
+        listing = await listFolderChildrenAllPages(accessToken, current.folderId, {
+          resourceKey: current.resourceKey,
+          signal,
+          maxRemaining,
+        });
 
-        for (const file of page.files ?? []) {
-          if (file.mimeType === FOLDER_MIME) {
-            if (current.depth < 5 && !visitedFolders.has(file.id)) {
+        // Fallback to allDrives if default corpus returned nothing or was incomplete.
+        if (listing.files.length === 0 || listing.incompleteSearch) {
+          const allDrivesListing = await listFolderChildrenAllPages(accessToken, current.folderId, {
+            corpora: 'allDrives',
+            resourceKey: current.resourceKey,
+            signal,
+            maxRemaining,
+          });
+          if (allDrivesListing.files.length > listing.files.length) {
+            listing = allDrivesListing;
+          }
+        }
+      }
+
+      if (diag && listing.incompleteSearch) {
+        diag.incompleteSearch = true;
+      }
+
+      for (const file of listing.files) {
+        // Resolve Google Drive shortcuts to their real folder or file target
+        if (file.mimeType === SHORTCUT_MIME && file.shortcutDetails?.targetId) {
+          const targetId = file.shortcutDetails.targetId;
+          const targetMime = file.shortcutDetails.targetMimeType || '';
+          if (targetMime === FOLDER_MIME) {
+            if (current.depth < 8 && !visitedFolders.has(targetId)) {
+              if (diag) diag.subfolderCount += 1;
               queue.push({
-                folderId: file.id,
+                folderId: targetId,
                 folderName: file.name,
                 relativePath: [...current.relativePath, file.name],
                 rootFolderId: current.rootFolderId,
                 rootFolderLabel: current.rootFolderLabel,
                 depth: current.depth + 1,
+                resourceKey: file.resourceKey,
               });
             }
             continue;
           }
-
-          if (seenFileIds.has(file.id)) continue;
-          const normalized = normalizeDriveFile(file, {
-            rootFolderId: current.rootFolderId,
-            rootFolderLabel: current.rootFolderLabel,
-            albumId: current.folderId,
-            relativeFolderNames: current.relativePath,
-          });
-          if (normalized) {
-            seenFileIds.add(file.id);
-            items.push(normalized);
+          if (!seenFileIds.has(targetId)) {
+            try {
+              const metaParams = new URLSearchParams({
+                fields: FILE_FIELDS,
+                supportsAllDrives: 'true',
+              });
+              const targetFile = await driveFetchJson<DriveFileRaw>(
+                `${DRIVE_API_BASE}/files/${encodeURIComponent(targetId)}?${metaParams.toString()}`,
+                accessToken,
+                signal,
+              );
+              const normalizedTarget = normalizeDriveFile(targetFile, {
+                rootFolderId: current.rootFolderId,
+                rootFolderLabel: current.rootFolderLabel,
+                albumId: current.folderId,
+                relativeFolderNames: current.relativePath,
+              });
+              if (normalizedTarget) {
+                seenFileIds.add(targetFile.id);
+                items.push(normalizedTarget);
+                if (diag) diag.fileCount += 1;
+              }
+            } catch (err) {
+              if (err instanceof DriveAuthError) throw err;
+              if ((err as Error)?.name === 'AbortError') throw err;
+            }
           }
+          continue;
         }
 
-        pageToken = page.nextPageToken;
-      } while (pageToken && items.length < MAX_ITEMS_PER_SYNC && !signal?.aborted);
+        if (file.mimeType === FOLDER_MIME) {
+          if (current.depth < 8 && !visitedFolders.has(file.id)) {
+            if (diag) diag.subfolderCount += 1;
+            queue.push({
+              folderId: file.id,
+              folderName: file.name,
+              relativePath: [...current.relativePath, file.name],
+              rootFolderId: current.rootFolderId,
+              rootFolderLabel: current.rootFolderLabel,
+              depth: current.depth + 1,
+              resourceKey: file.resourceKey,
+              driveId: file.driveId ?? current.driveId,
+            });
+          }
+          continue;
+        }
+
+        if (seenFileIds.has(file.id)) continue;
+        const normalized = normalizeDriveFile(file, {
+          rootFolderId: current.rootFolderId,
+          rootFolderLabel: current.rootFolderLabel,
+          albumId: current.folderId,
+          relativeFolderNames: current.relativePath,
+        });
+        if (normalized) {
+          seenFileIds.add(file.id);
+          items.push(normalized);
+          if (diag) diag.fileCount += 1;
+        }
+      }
     } catch (err) {
       if (err instanceof DriveAuthError) throw err;
       if ((err as Error)?.name === 'AbortError') throw err;
-      warnings.push(`Could not read "${current.folderName}": ${(err as Error).message}`);
+      const message = (err as Error).message || 'Unknown Drive error';
+      if (diag && !diag.error) diag.error = message;
+      warnings.push(`Could not read "${current.folderName}": ${message}`);
     }
   }
 
@@ -227,7 +484,12 @@ export async function indexConnectedFolders(
     currentFolderName: '',
   });
 
-  return { items, warnings };
+  return {
+    items,
+    warnings,
+    foldersScanned,
+    folderDiagnostics: Array.from(diagnosticsMap.values()),
+  };
 }
 
 // In-memory LRU blob cache with concurrency limiter for authenticated Drive thumbnails
@@ -288,13 +550,12 @@ export function revokeAllCachedBlobs(): void {
  */
 export async function fetchDriveMediaBlobUrl(
   accessToken: string,
-  item: Pick<MediaItem, 'id' | 'thumbnailLink' | 'kind' | 'sizeBytes'>,
+  item: Pick<MediaItem, 'id' | 'thumbnailLink' | 'kind' | 'sizeBytes' | 'mimeType'>,
   size = 640,
 ): Promise<string | null> {
   const cacheKey = `${item.id}:${size}`;
   const cached = blobCache.get(cacheKey);
   if (cached) {
-    // Refresh LRU order
     blobCache.delete(cacheKey);
     blobCache.set(cacheKey, cached);
     return cached;
@@ -305,34 +566,46 @@ export async function fetchDriveMediaBlobUrl(
 
   const task = runWithLimit(async () => {
     try {
+      // 1. Try resized thumbnail with Bearer token (isolated catch so CORS falls through!)
       const sizedThumb = resizeDriveThumbnailUrl(item.thumbnailLink, size);
       if (sizedThumb) {
-        const res = await fetch(sizedThumb, {
-          headers: { Authorization: `Bearer ${accessToken}` },
-        });
-        if (res.status === 401) throw new DriveAuthError();
-        if (res.ok) {
-          const blob = await res.blob();
-          const url = URL.createObjectURL(blob);
-          setCachedBlob(cacheKey, url);
-          return url;
+        try {
+          const res = await fetch(sizedThumb, {
+            headers: { Authorization: `Bearer ${accessToken}` },
+          });
+          if (res.status === 401) throw new DriveAuthError();
+          const contentType = res.headers.get('content-type') || '';
+          if (res.ok && contentType.startsWith('image/')) {
+            const blob = await res.blob();
+            const url = URL.createObjectURL(blob);
+            setCachedBlob(cacheKey, url);
+            return url;
+          }
+        } catch (thumbErr) {
+          if (thumbErr instanceof DriveAuthError) throw thumbErr;
+          // Fall through to alt=media below (lh3 often blocks Authorization CORS preflight)
         }
       }
 
-      // Fallback for photos without thumbnailLink (only if <= 18MB to protect memory)
-      if (item.kind === 'photo' && (!item.sizeBytes || item.sizeBytes <= 18 * 1024 * 1024)) {
+      // 2. Reliable CORS-enabled Drive API v3 media fallback for browser-supported photos
+      const lowerMime = (item.mimeType || '').toLowerCase();
+      const browserRenderablePhoto =
+        item.kind === 'photo' && !lowerMime.includes('heic') && !lowerMime.includes('heif');
+      if (browserRenderablePhoto && (!item.sizeBytes || item.sizeBytes <= 25 * 1024 * 1024)) {
         const mediaRes = await fetch(
           `${DRIVE_API_BASE}/files/${encodeURIComponent(item.id)}?alt=media&supportsAllDrives=true`,
           { headers: { Authorization: `Bearer ${accessToken}` } },
         );
         if (mediaRes.status === 401) throw new DriveAuthError();
-        if (mediaRes.ok) {
+        const contentType = mediaRes.headers.get('content-type') || '';
+        if (mediaRes.ok && contentType.startsWith('image/')) {
           const blob = await mediaRes.blob();
           const url = URL.createObjectURL(blob);
           setCachedBlob(cacheKey, url);
           return url;
         }
       }
+
       return null;
     } catch (err) {
       if (err instanceof DriveAuthError) throw err;

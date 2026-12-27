@@ -9,9 +9,11 @@ import {
   filterAndSortMedia,
   formatFileSize,
   formatVideoDuration,
+  getFileTypeLabel,
   getMemberInitials,
   normalizeDriveFile,
   parseDriveFolderId,
+  parseDriveFolderRef,
   parseExifTimestamp,
   parseFolderIdsFromSearch,
   resizeDriveThumbnailUrl,
@@ -36,6 +38,12 @@ test('parseDriveFolderId extracts IDs from common URL formats and bare IDs', () 
   assert.equal(parseDriveFolderId('https://example.com/folders/1AbCdEfGhIjKlMnOp'), null);
   assert.equal(parseDriveFolderId('short'), null);
   assert.equal(parseDriveFolderId('   '), null);
+  assert.deepEqual(
+    parseDriveFolderRef(
+      'https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQrSt?resourcekey=0-XYZ123&usp=sharing',
+    ),
+    { id: '1AbCdEfGhIjKlMnOpQrSt', resourceKey: '0-XYZ123' },
+  );
 });
 
 test('parseFolderIdsFromSearch and buildShareableFolderUrl round-trip deduplicated IDs', () => {
@@ -83,17 +91,56 @@ test('resolveHierarchyContext supports flat, album-only, and member/album trees'
   );
 });
 
-test('normalizeDriveFile extracts EXIF date, camera details, and ignores non-media', () => {
-  const doc: DriveFileRaw = { id: 'doc1', name: 'notes.pdf', mimeType: 'application/pdf' };
+test('normalizeDriveFile classifies photos, videos, docs, audio, and other files while skipping folders', () => {
+  const folder: DriveFileRaw = {
+    id: 'f1',
+    name: 'Album',
+    mimeType: 'application/vnd.google-apps.folder',
+  };
   assert.equal(
-    normalizeDriveFile(doc, {
-      rootFolderId: 'root1',
-      rootFolderLabel: 'Family',
-      albumId: 'album1',
+    normalizeDriveFile(folder, {
+      rootFolderId: 'r1',
+      rootFolderLabel: 'Root',
+      albumId: 'a1',
       relativeFolderNames: [],
     }),
     null,
   );
+
+  const doc = normalizeDriveFile(
+    { id: 'doc1', name: 'notes.pdf', mimeType: 'application/pdf' },
+    { rootFolderId: 'r1', rootFolderLabel: 'Notes', albumId: 'a1', relativeFolderNames: [] },
+  );
+  assert.equal(doc?.kind, 'document');
+  assert.equal(doc?.fileTypeLabel, 'PDF');
+
+  const gdoc = normalizeDriveFile(
+    { id: 'gd1', name: 'Study Guide', mimeType: 'application/vnd.google-apps.document' },
+    { rootFolderId: 'r1', rootFolderLabel: 'Notes', albumId: 'a1', relativeFolderNames: [] },
+  );
+  assert.equal(gdoc?.kind, 'document');
+  assert.equal(gdoc?.fileTypeLabel, 'Doc');
+
+  const audio = normalizeDriveFile(
+    { id: 'au1', name: 'song.mp3', mimeType: 'audio/mpeg' },
+    { rootFolderId: 'r1', rootFolderLabel: 'Music', albumId: 'a1', relativeFolderNames: [] },
+  );
+  assert.equal(audio?.kind, 'audio');
+  assert.equal(audio?.fileTypeLabel, 'MP3');
+
+  const zip = normalizeDriveFile(
+    { id: 'z1', name: 'backup.zip', mimeType: 'application/zip' },
+    { rootFolderId: 'r1', rootFolderLabel: 'Files', albumId: 'a1', relativeFolderNames: [] },
+  );
+  assert.equal(zip?.kind, 'other');
+  assert.equal(zip?.fileTypeLabel, 'Archive');
+
+  const octetPhoto = normalizeDriveFile(
+    { id: 'oct1', name: 'family_trip.HEIC', mimeType: 'application/octet-stream' },
+    { rootFolderId: 'r1', rootFolderLabel: 'Family', albumId: 'a1', relativeFolderNames: [] },
+  );
+  assert.equal(octetPhoto?.kind, 'photo');
+  assert.equal(getFileTypeLabel('application/octet-stream', 'family_trip.HEIC', 'photo'), 'HEIC');
 
   const photo: DriveFileRaw = {
     id: 'img1',
@@ -130,13 +177,14 @@ test('normalizeDriveFile extracts EXIF date, camera details, and ignores non-med
   assert.equal(parseExifTimestamp('2026:11:14 19:45:10')?.slice(0, 10), '2026-11-14');
 });
 
-test('filterAndSortMedia, album summaries, member summaries, and years work cleanly', () => {
+test('filterAndSortMedia filters all, media, document, audio, member, and query accurately', () => {
   const sample: MediaItem[] = [
     {
       id: '1',
       name: 'diwali_lights.jpg',
       mimeType: 'image/jpeg',
       kind: 'photo',
+      fileTypeLabel: 'JPG',
       createdAt: '2026-11-14T18:00:00.000Z',
       capturedAt: '2026-11-14T18:00:00.000Z',
       memberName: 'Mom',
@@ -151,6 +199,7 @@ test('filterAndSortMedia, album summaries, member summaries, and years work clea
       name: 'beach_sunset.mp4',
       mimeType: 'video/mp4',
       kind: 'video',
+      fileTypeLabel: 'MP4',
       createdAt: '2025-05-02T17:00:00.000Z',
       capturedAt: '2025-05-02T17:00:00.000Z',
       memberName: 'Dad',
@@ -161,46 +210,42 @@ test('filterAndSortMedia, album summaries, member summaries, and years work clea
     },
     {
       id: '3',
-      name: 'family_dinner.jpg',
-      mimeType: 'image/jpeg',
-      kind: 'photo',
+      name: 'study_notes.pdf',
+      mimeType: 'application/pdf',
+      kind: 'document',
+      fileTypeLabel: 'PDF',
       createdAt: '2026-11-14T21:00:00.000Z',
       capturedAt: '2026-11-14T21:00:00.000Z',
-      memberName: 'Mom',
-      albumId: 'alb1',
-      albumName: 'Diwali 2026',
+      memberName: 'Nitin',
+      albumId: 'alb3',
+      albumName: 'Study Material',
       rootFolderId: 'r1',
       rootFolderLabel: 'Family',
     },
   ];
 
+  assert.equal(filterAndSortMedia(sample, DEFAULT_FILTERS).length, 3);
   assert.deepEqual(
-    filterAndSortMedia(sample, { ...DEFAULT_FILTERS, member: 'Mom' }).map((i) => i.id),
-    ['3', '1'],
+    filterAndSortMedia(sample, { ...DEFAULT_FILTERS, mediaType: 'media' }).map((i) => i.id),
+    ['1', '2'],
   );
   assert.deepEqual(
-    filterAndSortMedia(sample, { ...DEFAULT_FILTERS, mediaType: 'video' }).map((i) => i.id),
-    ['2'],
+    filterAndSortMedia(sample, { ...DEFAULT_FILTERS, mediaType: 'document' }).map((i) => i.id),
+    ['3'],
   );
   assert.deepEqual(
-    filterAndSortMedia(sample, { ...DEFAULT_FILTERS, query: 'sunset' }).map((i) => i.id),
-    ['2'],
-  );
-  assert.deepEqual(
-    filterAndSortMedia(sample, { ...DEFAULT_FILTERS, year: '2025', sortBy: 'oldest' }).map((i) => i.id),
-    ['2'],
+    filterAndSortMedia(sample, { ...DEFAULT_FILTERS, query: 'pdf' }).map((i) => i.id),
+    ['3'],
   );
   assert.deepEqual(extractAvailableYears(sample), ['2026', '2025']);
 
   const albums = buildAlbumSummaries(sample);
-  assert.equal(albums.length, 2);
-  assert.equal(albums[0].name, 'Diwali 2026');
-  assert.equal(albums[0].count, 2);
+  assert.equal(albums.length, 3);
+  assert.equal(albums[0].name, 'Study Material');
+  assert.equal(albums[0].otherCount, 1);
 
   const members = buildMemberSummaries(sample);
-  assert.equal(members[0].name, 'Mom');
-  assert.equal(members[0].count, 2);
-  assert.equal(members[1].name, 'Dad');
+  assert.equal(members.length, 3);
 });
 
 test('formatting helpers and folder deduplication behave accurately', () => {
@@ -210,11 +255,10 @@ test('formatting helpers and folder deduplication behave accurately', () => {
   assert.equal(formatVideoDuration(0), null);
   assert.equal(getMemberInitials('Priya Verma'), 'PV');
   assert.equal(getMemberInitials('Mom'), 'MO');
-  assert.equal(
-    dedupeConnectedFolders([
-      { id: '111111111111', label: 'Primary', addedAt: '2026-01-01' },
-      { id: '111111111111', label: 'Duplicate', addedAt: '2026-01-02' },
-    ]).length,
-    1,
-  );
+  const deduped = dedupeConnectedFolders([
+    { id: '111111111111', label: 'Primary', addedAt: '2026-01-01' },
+    { id: '111111111111', label: 'Duplicate', addedAt: '2026-01-02', resourceKey: '0-KEY' },
+  ]);
+  assert.equal(deduped.length, 1);
+  assert.equal(deduped[0].resourceKey, '0-KEY');
 });

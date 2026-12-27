@@ -7,6 +7,7 @@ import type { User } from 'firebase/auth';
 import { Loader2 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlbumsView } from './components/AlbumsView';
+import { AppShell } from './components/AppShell';
 import { EmptyConnectState } from './components/EmptyConnectState';
 import { FolderManagerModal } from './components/FolderManagerModal';
 import { GalleryView } from './components/GalleryView';
@@ -14,7 +15,6 @@ import { LightboxModal } from './components/LightboxModal';
 import { MembersView } from './components/MembersView';
 import { SetupGuideDrawer } from './components/SetupGuideDrawer';
 import { SignedOutLanding } from './components/SignedOutLanding';
-import { TopBar } from './components/TopBar';
 import { clearAccessToken, googleSignIn, initAuth, logout } from './services/auth';
 import {
   DriveAuthError,
@@ -25,6 +25,7 @@ import {
 import {
   DEFAULT_FILTERS,
   type ConnectedFolder,
+  type FolderDiagnostic,
   type GalleryFilters,
   type IndexProgress,
   type MediaItem,
@@ -61,6 +62,8 @@ export default function App() {
   const [mediaItems, setMediaItems] = useState<MediaItem[]>([]);
   const [isIndexing, setIsIndexing] = useState(false);
   const [indexProgress, setIndexProgress] = useState<IndexProgress | null>(null);
+  const [lastSyncStats, setLastSyncStats] = useState<{ foldersScanned: number } | null>(null);
+  const [folderDiagnostics, setFolderDiagnostics] = useState<FolderDiagnostic[]>([]);
   const [syncWarnings, setSyncWarnings] = useState<string[]>([]);
   const [syncError, setSyncError] = useState<string | null>(null);
 
@@ -73,7 +76,6 @@ export default function App() {
   const urlFolderIds = useMemo(() => parseFolderIdsFromSearch(window.location.search), []);
   const abortRef = useRef<AbortController | null>(null);
 
-  // Merge URL `?folder=` IDs with saved localStorage bookmarks (non-sensitive preferences).
   useEffect(() => {
     const saved = loadSavedFolders();
     const fromUrl: ConnectedFolder[] = urlFolderIds.map((id) => ({
@@ -81,8 +83,7 @@ export default function App() {
       label: 'Shared Family Folder',
       addedAt: new Date().toISOString(),
     }));
-    const merged = dedupeConnectedFolders([...fromUrl, ...saved]);
-    setConnectedFolders(merged);
+    setConnectedFolders(dedupeConnectedFolders([...fromUrl, ...saved]));
   }, [urlFolderIds]);
 
   useEffect(() => {
@@ -114,7 +115,7 @@ export default function App() {
     clearAccessToken();
     setToken(null);
     setNeedsAuth(true);
-    setAuthNotice('Your Google session expired. Sign in again to keep viewing your family archive.');
+    setAuthNotice('Your Google session expired. Sign in again to continue.');
   }, []);
 
   const syncFolders = useCallback(
@@ -124,6 +125,8 @@ export default function App() {
         setMediaItems([]);
         setSyncWarnings([]);
         setSyncError(null);
+        setLastSyncStats(null);
+        setFolderDiagnostics([]);
         return;
       }
 
@@ -132,10 +135,13 @@ export default function App() {
       setIsIndexing(true);
       setSyncError(null);
       setSyncWarnings([]);
-      setIndexProgress({ foldersScanned: 0, itemsFound: 0, currentFolderName: foldersToSync[0].label });
+      setIndexProgress({
+        foldersScanned: 0,
+        itemsFound: 0,
+        currentFolderName: foldersToSync[0].label,
+      });
 
       try {
-        // Resolve human folder names for any placeholder URL-imported entries
         const hydrated = await Promise.all(
           foldersToSync.map(async (folder) => {
             if (folder.label !== 'Shared Family Folder') return folder;
@@ -165,6 +171,8 @@ export default function App() {
         if (!controller.signal.aborted) {
           setMediaItems(result.items);
           setSyncWarnings(result.warnings);
+          setFolderDiagnostics(result.folderDiagnostics);
+          setLastSyncStats({ foldersScanned: result.foldersScanned });
         }
       } catch (err) {
         if ((err as Error)?.name === 'AbortError') return;
@@ -183,7 +191,6 @@ export default function App() {
     [handleAuthExpired],
   );
 
-  // Automatically sync when authenticated and folder list changes
   const folderIdsKey = connectedFolders.map((f) => f.id).join(',');
   useEffect(() => {
     if (!token || needsAuth) return;
@@ -192,6 +199,7 @@ export default function App() {
   }, [token, needsAuth, folderIdsKey]);
 
   const handleLogin = async () => {
+    if (isLoggingIn) return;
     setIsLoggingIn(true);
     setAuthNotice(null);
     try {
@@ -200,10 +208,18 @@ export default function App() {
         setUser(result.user);
         setToken(result.accessToken);
         setNeedsAuth(false);
+      } else {
+        setAuthNotice('Sign-in was closed before finishing. Click Sign in with Google to try again.');
       }
     } catch (err) {
-      console.error('Sign in failed:', err);
-      setAuthNotice('Sign-in was cancelled or blocked. Please allow pop-ups and try again.');
+      const code = (err as { code?: string })?.code;
+      if (code === 'auth/popup-blocked') {
+        setAuthNotice('Pop-up was blocked by your browser. Please allow pop-ups and try again.');
+      } else if (code === 'auth/unauthorized-domain') {
+        setAuthNotice('This domain is not authorized for Google sign-in yet.');
+      } else {
+        setAuthNotice('Could not complete Google sign-in. Please try again.');
+      }
     } finally {
       setIsLoggingIn(false);
     }
@@ -219,20 +235,31 @@ export default function App() {
     setActiveView('gallery');
   };
 
-  const handleAddFolderById = async (folderId: string, customLabel?: string) => {
+  const handleAddFolderById = async (
+    folderId: string,
+    customLabel?: string,
+    resourceKey?: string,
+  ) => {
     if (!token) throw new Error('Please sign in first.');
     let label = customLabel?.trim() || '';
+    let resolvedResourceKey = resourceKey;
     if (!label) {
-      const meta = await fetchFolderMetadata(token, folderId);
+      const meta = await fetchFolderMetadata(token, folderId, undefined, resourceKey);
       if (!meta.isFolder) {
         throw new Error('That link points to a single file, not a Google Drive folder.');
       }
       label = meta.name;
+      resolvedResourceKey = meta.resourceKey || resourceKey;
     }
 
     const updated = dedupeConnectedFolders([
       ...connectedFolders,
-      { id: folderId, label, addedAt: new Date().toISOString() },
+      {
+        id: folderId,
+        label,
+        addedAt: new Date().toISOString(),
+        ...(resolvedResourceKey ? { resourceKey: resolvedResourceKey } : {}),
+      },
     ]);
     setConnectedFolders(updated);
     saveFolders(updated);
@@ -267,9 +294,8 @@ export default function App() {
 
   if (isCheckingAuth) {
     return (
-      <div className="flex min-h-screen flex-col items-center justify-center bg-[#050505] text-[#A1A1AA]">
+      <div className="flex h-[100dvh] flex-col items-center justify-center bg-[#050505] text-[#A1A1AA]">
         <Loader2 className="h-6 w-6 animate-spin text-[#F2B705]" aria-hidden="true" />
-        <p className="mt-3 text-xs font-medium tracking-wide">Checking Google session…</p>
       </div>
     );
   }
@@ -277,17 +303,7 @@ export default function App() {
   const isAuthenticated = !needsAuth && Boolean(token);
 
   return (
-    <div className="min-h-screen bg-[#050505] text-[#F4F4F5]">
-      <TopBar
-        isAuthenticated={isAuthenticated}
-        activeView={activeView}
-        onChangeView={setActiveView}
-        onOpenGuide={() => setGuideOpen(true)}
-        onOpenFolderManager={() => setFolderManagerOpen(true)}
-        onSignIn={handleLogin}
-        isSigningIn={isLoggingIn}
-      />
-
+    <>
       {!isAuthenticated ? (
         <SignedOutLanding
           onSignIn={handleLogin}
@@ -296,78 +312,91 @@ export default function App() {
           onOpenGuide={() => setGuideOpen(true)}
           hasSharedUrlFolder={urlFolderIds.length > 0}
         />
-      ) : connectedFolders.length === 0 ? (
-        <EmptyConnectState
-          userEmail={user?.email ?? null}
-          onQuickAddFolder={(id) => handleAddFolderById(id)}
-          onOpenFolderManager={() => setFolderManagerOpen(true)}
-          onOpenGuide={() => setGuideOpen(true)}
-        />
       ) : (
-        <main>
-          {syncError && (
-            <div
-              role="alert"
-              className="mx-auto mt-6 flex max-w-[1440px] flex-wrap items-center justify-between gap-3 px-4 sm:px-6 lg:px-10"
-            >
-              <div className="flex w-full items-center justify-between gap-4 rounded-md border border-red-500/40 bg-red-950/30 px-4 py-3 text-sm text-red-200">
-                <span>{syncError}</span>
-                <button
-                  type="button"
-                  onClick={() => token && syncFolders(token, connectedFolders)}
-                  className="shrink-0 rounded border border-red-400/40 px-3 py-1 text-xs font-medium hover:bg-red-900/40 cursor-pointer"
-                >
-                  Retry
-                </button>
-              </div>
-            </div>
-          )}
-
-          {activeView === 'gallery' && (
-            <GalleryView
-              items={mediaItems}
-              filteredItems={filteredItems}
-              members={members}
-              albums={albums}
-              years={years}
-              filters={filters}
-              onUpdateFilters={handleUpdateFilters}
-              onResetFilters={handleResetFilters}
-              onSelectItem={(item) => {
-                const idx = filteredItems.findIndex((i) => i.id === item.id);
-                if (idx >= 0) setLightboxIndex(idx);
-              }}
-              onRefresh={() => token && syncFolders(token, connectedFolders)}
-              isIndexing={isIndexing}
-              progress={indexProgress}
-              warnings={syncWarnings}
-              accessToken={token!}
-              onAuthExpired={handleAuthExpired}
+        <AppShell
+          activeView={activeView}
+          onChangeView={setActiveView}
+          onOpenFolders={() => setFolderManagerOpen(true)}
+          onOpenGuide={() => setGuideOpen(true)}
+          onSignOut={handleSignOut}
+          userEmail={user?.email ?? null}
+          folderCount={connectedFolders.length}
+        >
+          {connectedFolders.length === 0 ? (
+            <EmptyConnectState
+              userEmail={user?.email ?? null}
+              onQuickAddFolder={(id) => handleAddFolderById(id)}
+              onOpenFolderManager={() => setFolderManagerOpen(true)}
+              onOpenGuide={() => setGuideOpen(true)}
             />
-          )}
+          ) : (
+            <>
+              {syncError && (
+                <div role="alert" className="px-4 pt-4 sm:px-6">
+                  <div className="flex w-full items-center justify-between gap-4 rounded-xl border border-red-500/40 bg-red-950/30 px-4 py-3 text-sm text-red-200">
+                    <span>{syncError}</span>
+                    <button
+                      type="button"
+                      onClick={() => token && syncFolders(token, connectedFolders)}
+                      className="shrink-0 rounded-lg border border-red-400/40 px-3 py-1 text-xs font-medium hover:bg-red-900/40 cursor-pointer"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                </div>
+              )}
 
-          {activeView === 'albums' && (
-            <AlbumsView
-              albums={albums}
-              accessToken={token!}
-              onSelectAlbum={(albumId) => {
-                handleUpdateFilters({ albumId, member: 'all' });
-                setActiveView('gallery');
-              }}
-              onAuthExpired={handleAuthExpired}
-            />
-          )}
+              {activeView === 'gallery' && (
+                <GalleryView
+                  items={mediaItems}
+                  filteredItems={filteredItems}
+                  members={members}
+                  albums={albums}
+                  years={years}
+                  filters={filters}
+                  onUpdateFilters={handleUpdateFilters}
+                  onResetFilters={handleResetFilters}
+                  onSelectItem={(item) => {
+                    const idx = filteredItems.findIndex((i) => i.id === item.id);
+                    if (idx >= 0) setLightboxIndex(idx);
+                  }}
+                  onRefresh={() => token && syncFolders(token, connectedFolders)}
+                  onOpenFolders={() => setFolderManagerOpen(true)}
+                  connectedFolderNames={connectedFolders.map((f) => f.label)}
+                  folderDiagnostics={folderDiagnostics}
+                  lastSyncStats={lastSyncStats}
+                  isIndexing={isIndexing}
+                  progress={indexProgress}
+                  warnings={syncWarnings}
+                  accessToken={token!}
+                  onAuthExpired={handleAuthExpired}
+                />
+              )}
 
-          {activeView === 'members' && (
-            <MembersView
-              members={members}
-              onSelectMember={(memberName) => {
-                handleUpdateFilters({ member: memberName, albumId: 'all' });
-                setActiveView('gallery');
-              }}
-            />
+              {activeView === 'albums' && (
+                <AlbumsView
+                  albums={albums}
+                  accessToken={token!}
+                  onSelectAlbum={(albumId) => {
+                    handleUpdateFilters({ albumId, member: 'all' });
+                    setActiveView('gallery');
+                  }}
+                  onAuthExpired={handleAuthExpired}
+                />
+              )}
+
+              {activeView === 'members' && (
+                <MembersView
+                  members={members}
+                  onSelectMember={(memberName) => {
+                    handleUpdateFilters({ member: memberName, albumId: 'all' });
+                    setActiveView('gallery');
+                  }}
+                />
+              )}
+            </>
           )}
-        </main>
+        </AppShell>
       )}
 
       <SetupGuideDrawer open={guideOpen} onClose={() => setGuideOpen(false)} />
@@ -379,6 +408,7 @@ export default function App() {
           accessToken={token}
           userEmail={user?.email ?? null}
           connectedFolders={connectedFolders}
+          folderDiagnostics={folderDiagnostics}
           onAddFolderById={handleAddFolderById}
           onRemoveFolder={handleRemoveFolder}
           onSignOut={handleSignOut}
@@ -396,6 +426,6 @@ export default function App() {
           onAuthExpired={handleAuthExpired}
         />
       )}
-    </div>
+    </>
   );
 }

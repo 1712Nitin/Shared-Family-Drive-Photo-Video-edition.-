@@ -1,6 +1,7 @@
-import { BookOpen, FolderPlus, Loader2 } from 'lucide-react';
+import { Loader2 } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
 import { parseDriveFolderId } from '../utils/galleryLogic';
+import { InfoTip } from './InfoTip';
 
 interface EmptyConnectStateProps {
   userEmail: string | null;
@@ -24,7 +25,7 @@ export function EmptyConnectState({
     setError(null);
     const parsedId = parseDriveFolderId(input);
     if (!parsedId) {
-      setError('Paste a valid Google Drive folder URL (e.g. drive.google.com/drive/folders/...) or folder ID.');
+      setError('Paste a valid Google Drive folder link or ID.');
       return;
     }
     setSubmitting(true);
@@ -32,25 +33,31 @@ export function EmptyConnectState({
       await onQuickAddFolder(parsedId);
       setInput('');
     } catch (err) {
-      setError((err as Error).message || 'Could not access that Google Drive folder.');
+      setError((err as Error).message || 'Could not access that folder.');
     } finally {
       setSubmitting(false);
     }
   };
 
   return (
-    <section className="mx-auto max-w-2xl px-4 py-20 text-center sm:px-6">
-      <p className="text-xs font-medium text-[#A1A1AA]">
-        Signed in{userEmail ? ` as ${userEmail}` : ''}
-      </p>
-      <h1 className="mt-3 font-display text-4xl font-medium text-[#F4F4F5] sm:text-5xl">
-        Connect your family’s Google Drive
+    <section className="mx-auto flex min-h-full max-w-md flex-col justify-center px-6 py-16 text-center">
+      {userEmail && <p className="font-mono text-xs text-[#71717A]">{userEmail}</p>}
+      <h1 className="mt-2 font-display text-4xl font-medium text-[#F4F4F5]">
+        Connect a folder
       </h1>
-      <p className="mx-auto mt-4 max-w-[54ch] text-sm leading-relaxed text-[#A1A1AA]">
-        Paste the link to any shared family folder below, or browse folders already shared with your Google account. Nothing is ever copied or modified.
+      <p className="mt-3 text-sm text-[#A1A1AA]">
+        Paste a shared Google Drive folder{' '}
+        <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+          <span>link.</span>
+          <InfoTip
+            label="How storage works"
+            align="right"
+            text="Each family member keeps files in their own Drive (free 15 GB each) and shares their folder link. Connect multiple folders anytime."
+          />
+        </span>
       </p>
 
-      <form onSubmit={handleSubmit} className="mt-8 flex flex-col gap-3 sm:flex-row">
+      <form onSubmit={handleSubmit} className="mt-7 flex flex-col gap-3 sm:flex-row">
         <label htmlFor="quick-folder-input" className="sr-only">
           Google Drive folder link or ID
         </label>
@@ -59,16 +66,16 @@ export function EmptyConnectState({
           type="text"
           value={input}
           onChange={(e) => setInput(e.target.value)}
-          placeholder="https://drive.google.com/drive/folders/..."
-          className="h-11 flex-1 rounded-md border border-[#27272A] bg-[#111113] px-4 text-sm text-[#F4F4F5] placeholder:text-[#71717A] focus:border-[#F2B705] focus:outline-none"
+          placeholder="Paste Drive folder link…"
+          className="h-11 flex-1 rounded-xl border border-[#27272A] bg-[#111113] px-4 text-sm text-[#F4F4F5] placeholder:text-[#71717A] focus:border-[#F2B705] focus:outline-none"
         />
         <button
           type="submit"
           disabled={submitting}
-          className="inline-flex h-11 items-center justify-center gap-2 rounded-md bg-[#F2B705] px-5 text-sm font-semibold text-[#050505] transition-colors hover:bg-[#FACC15] disabled:opacity-60 whitespace-nowrap cursor-pointer"
+          className="inline-flex h-11 items-center justify-center gap-2 rounded-xl bg-[#F2B705] px-5 text-sm font-semibold text-[#050505] transition-colors hover:bg-[#FACC15] disabled:opacity-60 whitespace-nowrap cursor-pointer"
         >
           {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
-          Connect folder
+          Connect
         </button>
       </form>
 
@@ -78,22 +85,20 @@ export function EmptyConnectState({
         </p>
       )}
 
-      <div className="mt-8 flex flex-wrap items-center justify-center gap-4">
+      <div className="mt-7 flex items-center justify-center gap-6 text-xs font-medium text-[#A1A1AA]">
         <button
           type="button"
           onClick={onOpenFolderManager}
-          className="inline-flex h-10 items-center gap-2 rounded-md border border-[#27272A] bg-[#111113] px-4 text-sm font-medium text-[#F4F4F5] transition-colors hover:border-[#F2B705]/60 hover:text-[#F2B705] cursor-pointer"
+          className="underline decoration-[#3F3F46] underline-offset-4 hover:text-[#F2B705] hover:decoration-[#F2B705] cursor-pointer"
         >
-          <FolderPlus className="h-4 w-4" />
-          Browse shared folders
+          Browse Drive
         </button>
         <button
           type="button"
           onClick={onOpenGuide}
-          className="inline-flex h-10 items-center gap-2 rounded-md border border-[#27272A] px-4 text-sm font-medium text-[#A1A1AA] transition-colors hover:text-[#F4F4F5] cursor-pointer"
+          className="underline decoration-[#3F3F46] underline-offset-4 hover:text-[#F4F4F5] cursor-pointer"
         >
-          <BookOpen className="h-4 w-4" />
-          Folder setup guide
+          Setup guide
         </button>
       </div>
     </section>

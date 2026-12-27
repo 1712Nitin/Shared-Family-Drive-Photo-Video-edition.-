@@ -1,4 +1,6 @@
-export type MediaKind = 'photo' | 'video';
+export type MediaKind = 'photo' | 'video' | 'document' | 'audio' | 'other';
+
+export type MediaFilter = 'all' | 'media' | MediaKind;
 
 export type ViewMode = 'gallery' | 'albums' | 'members';
 
@@ -8,6 +10,7 @@ export interface ConnectedFolder {
   id: string;
   label: string;
   addedAt: string;
+  resourceKey?: string;
 }
 
 export interface DriveOwnerRaw {
@@ -47,6 +50,16 @@ export interface DriveFileRaw {
   imageMediaMetadata?: DriveImageMetadataRaw;
   videoMediaMetadata?: DriveVideoMetadataRaw;
   parents?: string[];
+  driveId?: string;
+  resourceKey?: string;
+  trashed?: boolean;
+  capabilities?: {
+    canListChildren?: boolean;
+  };
+  shortcutDetails?: {
+    targetId?: string;
+    targetMimeType?: string;
+  };
 }
 
 export interface MediaItem {
@@ -54,6 +67,7 @@ export interface MediaItem {
   name: string;
   mimeType: string;
   kind: MediaKind;
+  fileTypeLabel: string;
   createdAt: string;
   capturedAt: string;
   memberName: string;
@@ -79,6 +93,7 @@ export interface AlbumSummary {
   count: number;
   photoCount: number;
   videoCount: number;
+  otherCount: number;
   latestDate: string;
   earliestDate: string;
   contributors: string[];
@@ -91,6 +106,7 @@ export interface MemberSummary {
   count: number;
   photoCount: number;
   videoCount: number;
+  otherCount: number;
   latestDate: string;
   albums: string[];
   coverItem: MediaItem;
@@ -99,7 +115,7 @@ export interface MemberSummary {
 export interface GalleryFilters {
   member: string;
   albumId: string;
-  mediaType: 'all' | 'photo' | 'video';
+  mediaType: MediaFilter;
   year: string;
   query: string;
   sortBy: SortOrder;
@@ -111,6 +127,18 @@ export interface SharedFolderCandidate {
   ownerName: string;
   modifiedTime?: string;
   shared: boolean;
+  resourceKey?: string;
+}
+
+export interface FolderDiagnostic {
+  id: string;
+  name: string;
+  fileCount: number;
+  subfolderCount: number;
+  incompleteSearch?: boolean;
+  canListChildren?: boolean;
+  trashed?: boolean;
+  error?: string;
 }
 
 export interface IndexProgress {

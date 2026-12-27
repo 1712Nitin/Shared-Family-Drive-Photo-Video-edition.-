@@ -11,15 +11,16 @@ import type {
 const DRIVE_FOLDER_ID_REGEX = /^[a-zA-Z0-9_-]{10,120}$/;
 
 /**
- * Extracts a Google Drive folder ID from common sharing URL formats or raw IDs.
+ * Extracts a Google Drive folder ID and optional resourceKey from common URL formats or raw IDs.
  */
-export function parseDriveFolderId(input: string): string | null {
+export function parseDriveFolderRef(
+  input: string,
+): { id: string; resourceKey?: string } | null {
   const trimmed = input.trim();
   if (!trimmed) return null;
 
-  // Bare folder ID
   if (DRIVE_FOLDER_ID_REGEX.test(trimmed) && !trimmed.includes('http')) {
-    return trimmed;
+    return { id: trimmed };
   }
 
   try {
@@ -27,23 +28,30 @@ export function parseDriveFolderId(input: string): string | null {
     const host = url.hostname.toLowerCase();
     if (!host.endsWith('google.com')) return null;
 
-    // https://drive.google.com/drive/folders/<ID>?usp=sharing
-    // https://drive.google.com/drive/u/0/folders/<ID>
+    const resourceKey =
+      url.searchParams.get('resourcekey') || url.searchParams.get('resourceKey') || undefined;
+
     const folderMatch = url.pathname.match(/\/folders\/([a-zA-Z0-9_-]{10,120})/);
     if (folderMatch?.[1]) {
-      return folderMatch[1];
+      return resourceKey ? { id: folderMatch[1], resourceKey } : { id: folderMatch[1] };
     }
 
-    // https://drive.google.com/open?id=<ID>
     const queryId = url.searchParams.get('id');
     if (queryId && DRIVE_FOLDER_ID_REGEX.test(queryId)) {
-      return queryId;
+      return resourceKey ? { id: queryId, resourceKey } : { id: queryId };
     }
   } catch {
     return null;
   }
 
   return null;
+}
+
+/**
+ * Extracts a Google Drive folder ID from common sharing URL formats or raw IDs.
+ */
+export function parseDriveFolderId(input: string): string | null {
+  return parseDriveFolderRef(input)?.id ?? null;
 }
 
 /**
@@ -90,26 +98,94 @@ export function dedupeConnectedFolders(folders: ConnectedFolder[]): ConnectedFol
   for (const folder of folders) {
     const id = folder.id.trim();
     if (!id) continue;
-    if (!seen.has(id)) {
+    const existing = seen.get(id);
+    if (!existing) {
       seen.set(id, {
         id,
         label: folder.label.trim() || 'Shared Folder',
         addedAt: folder.addedAt,
+        ...(folder.resourceKey ? { resourceKey: folder.resourceKey } : {}),
       });
+    } else if (!existing.resourceKey && folder.resourceKey) {
+      seen.set(id, { ...existing, resourceKey: folder.resourceKey });
     }
   }
   return Array.from(seen.values());
 }
 
+const PHOTO_EXT_REGEX = /\.(jpe?g|png|webp|gif|heic|heif|avif|bmp|tiff?|dng|raw)$/i;
+const VIDEO_EXT_REGEX = /\.(mp4|mov|m4v|webm|mkv|avi|3gp|wmv|flv)$/i;
+const AUDIO_EXT_REGEX = /\.(mp3|m4a|wav|flac|ogg|aac|opus|wma)$/i;
+const DOC_EXT_REGEX = /\.(pdf|docx?|xlsx?|pptx?|txt|md|csv|rtf|epub|json|xml|odt|ods|odp)$/i;
+
 /**
- * Determines whether a Drive MIME type represents a supported photo or video.
+ * Classifies any Google Drive file into a display category.
+ * Returns null only for Drive folders and unresolved shortcuts.
  */
-export function normalizeMediaKind(mimeType: string): MediaKind | null {
-  if (!mimeType) return null;
-  const lower = mimeType.toLowerCase();
+export function normalizeMediaKind(mimeType: string, fileName?: string): MediaKind | null {
+  const lower = (mimeType || '').toLowerCase();
+  if (
+    lower === 'application/vnd.google-apps.folder' ||
+    lower === 'application/vnd.google-apps.shortcut'
+  ) {
+    return null;
+  }
+
   if (lower.startsWith('image/')) return 'photo';
   if (lower.startsWith('video/')) return 'video';
-  return null;
+  if (lower.startsWith('audio/')) return 'audio';
+
+  if (
+    lower === 'application/pdf' ||
+    lower.startsWith('text/') ||
+    lower.includes('document') ||
+    lower.includes('spreadsheet') ||
+    lower.includes('presentation') ||
+    lower.includes('msword') ||
+    lower.includes('ms-excel') ||
+    lower.includes('ms-powerpoint') ||
+    lower.includes('rtf') ||
+    lower.includes('epub') ||
+    lower === 'application/json' ||
+    lower === 'application/vnd.google-apps.form' ||
+    lower === 'application/vnd.google-apps.drawing'
+  ) {
+    return 'document';
+  }
+
+  if (fileName) {
+    if (PHOTO_EXT_REGEX.test(fileName)) return 'photo';
+    if (VIDEO_EXT_REGEX.test(fileName)) return 'video';
+    if (AUDIO_EXT_REGEX.test(fileName)) return 'audio';
+    if (DOC_EXT_REGEX.test(fileName)) return 'document';
+  }
+
+  return 'other';
+}
+
+/**
+ * Derives a short human-friendly badge label for any Drive file type.
+ */
+export function getFileTypeLabel(mimeType: string, fileName: string, kind: MediaKind): string {
+  const lower = (mimeType || '').toLowerCase();
+  if (lower === 'application/pdf') return 'PDF';
+  if (lower === 'application/vnd.google-apps.document') return 'Doc';
+  if (lower === 'application/vnd.google-apps.spreadsheet') return 'Sheet';
+  if (lower === 'application/vnd.google-apps.presentation') return 'Slides';
+  if (lower === 'application/vnd.google-apps.form') return 'Form';
+  if (lower === 'application/vnd.google-apps.drawing') return 'Drawing';
+  if (lower.includes('zip') || lower.includes('compressed') || lower.includes('archive')) return 'Archive';
+
+  const extMatch = fileName.match(/\.([a-zA-Z0-9]{1,5})$/);
+  if (extMatch?.[1]) {
+    return extMatch[1].toUpperCase();
+  }
+
+  if (kind === 'photo') return 'Photo';
+  if (kind === 'video') return 'Video';
+  if (kind === 'audio') return 'Audio';
+  if (kind === 'document') return 'Doc';
+  return 'File';
 }
 
 /**
@@ -132,10 +208,6 @@ export function resizeDriveThumbnailUrl(
 
 /**
  * Resolves the family member name and album label from folder nesting depth.
- * Supports:
- * - Root → File (depth 0): member = Drive uploader, album = rootLabel
- * - Root → Album → File (depth 1): member = Drive uploader, album = Album
- * - Root → Member → Album → File (depth >= 2): member = Member, album = Album (joined if deeper)
  */
 export function resolveHierarchyContext(
   relativeFolderNames: string[],
@@ -179,7 +251,7 @@ export function parseExifTimestamp(raw: string | undefined): string | null {
 }
 
 /**
- * Normalizes a raw Google Drive v3 file object into a gallery MediaItem.
+ * Normalizes a raw Google Drive v3 file object into a unified MediaItem.
  */
 export function normalizeDriveFile(
   file: DriveFileRaw,
@@ -190,7 +262,7 @@ export function normalizeDriveFile(
     relativeFolderNames: string[];
   },
 ): MediaItem | null {
-  const kind = normalizeMediaKind(file.mimeType);
+  const kind = normalizeMediaKind(file.mimeType, file.name);
   if (!kind) return null;
 
   const owner = file.owners?.[0];
@@ -229,6 +301,7 @@ export function normalizeDriveFile(
     name: file.name,
     mimeType: file.mimeType,
     kind,
+    fileTypeLabel: getFileTypeLabel(file.mimeType, file.name, kind),
     createdAt,
     capturedAt,
     memberName,
@@ -298,7 +371,7 @@ export function extractYear(iso: string): string | null {
 }
 
 /**
- * Filters and sorts media items instantaneously in memory.
+ * Filters and sorts Drive items instantaneously in memory.
  */
 export function filterAndSortMedia(items: MediaItem[], filters: GalleryFilters): MediaItem[] {
   const normalizedQuery = filters.query.trim().toLowerCase();
@@ -306,11 +379,17 @@ export function filterAndSortMedia(items: MediaItem[], filters: GalleryFilters):
   const filtered = items.filter((item) => {
     if (filters.member !== 'all' && item.memberName !== filters.member) return false;
     if (filters.albumId !== 'all' && item.albumId !== filters.albumId) return false;
-    if (filters.mediaType !== 'all' && item.kind !== filters.mediaType) return false;
+
+    if (filters.mediaType === 'media') {
+      if (item.kind !== 'photo' && item.kind !== 'video') return false;
+    } else if (filters.mediaType !== 'all' && item.kind !== filters.mediaType) {
+      return false;
+    }
+
     if (filters.year !== 'all' && extractYear(item.capturedAt) !== filters.year) return false;
 
     if (normalizedQuery) {
-      const haystack = `${item.name} ${item.memberName} ${item.albumName} ${item.rootFolderLabel}`.toLowerCase();
+      const haystack = `${item.name} ${item.memberName} ${item.albumName} ${item.rootFolderLabel} ${item.fileTypeLabel}`.toLowerCase();
       if (!haystack.includes(normalizedQuery)) return false;
     }
 
@@ -343,7 +422,7 @@ export function extractAvailableYears(items: MediaItem[]): string[] {
 }
 
 /**
- * Builds derived Album summaries sorted by most recent capture date.
+ * Builds derived Folder/Album summaries sorted by most recent date.
  */
 export function buildAlbumSummaries(items: MediaItem[]): AlbumSummary[] {
   const groups = new Map<
@@ -355,6 +434,7 @@ export function buildAlbumSummaries(items: MediaItem[]): AlbumSummary[] {
       contributors: Set<string>;
       photoCount: number;
       videoCount: number;
+      otherCount: number;
     }
   >();
 
@@ -368,13 +448,15 @@ export function buildAlbumSummaries(items: MediaItem[]): AlbumSummary[] {
         contributors: new Set(),
         photoCount: 0,
         videoCount: 0,
+        otherCount: 0,
       };
       groups.set(item.albumId, group);
     }
     group.items.push(item);
     group.contributors.add(item.memberName);
     if (item.kind === 'photo') group.photoCount += 1;
-    else group.videoCount += 1;
+    else if (item.kind === 'video') group.videoCount += 1;
+    else group.otherCount += 1;
   }
 
   const summaries: AlbumSummary[] = [];
@@ -382,13 +464,17 @@ export function buildAlbumSummaries(items: MediaItem[]): AlbumSummary[] {
     const ordered = [...group.items].sort(
       (a, b) => (new Date(b.capturedAt).getTime() || 0) - (new Date(a.capturedAt).getTime() || 0),
     );
-    const coverItem = ordered.find((it) => it.kind === 'photo' && it.thumbnailLink) ?? ordered[0];
+    const coverItem =
+      ordered.find((it) => it.kind === 'photo' && it.thumbnailLink) ??
+      ordered.find((it) => Boolean(it.thumbnailLink)) ??
+      ordered[0];
     summaries.push({
       id,
       name: group.name,
       count: ordered.length,
       photoCount: group.photoCount,
       videoCount: group.videoCount,
+      otherCount: group.otherCount,
       latestDate: ordered[0].capturedAt,
       earliestDate: ordered[ordered.length - 1].capturedAt,
       contributors: Array.from(group.contributors).sort((a, b) => a.localeCompare(b)),
@@ -414,19 +500,21 @@ export function buildMemberSummaries(items: MediaItem[]): MemberSummary[] {
       albums: Set<string>;
       photoCount: number;
       videoCount: number;
+      otherCount: number;
     }
   >();
 
   for (const item of items) {
     let group = groups.get(item.memberName);
     if (!group) {
-      group = { items: [], albums: new Set(), photoCount: 0, videoCount: 0 };
+      group = { items: [], albums: new Set(), photoCount: 0, videoCount: 0, otherCount: 0 };
       groups.set(item.memberName, group);
     }
     group.items.push(item);
     group.albums.add(item.albumName);
     if (item.kind === 'photo') group.photoCount += 1;
-    else group.videoCount += 1;
+    else if (item.kind === 'video') group.videoCount += 1;
+    else group.otherCount += 1;
   }
 
   const summaries: MemberSummary[] = [];
@@ -440,6 +528,7 @@ export function buildMemberSummaries(items: MediaItem[]): MemberSummary[] {
       count: ordered.length,
       photoCount: group.photoCount,
       videoCount: group.videoCount,
+      otherCount: group.otherCount,
       latestDate: ordered[0].capturedAt,
       albums: Array.from(group.albums).sort((a, b) => a.localeCompare(b)),
       coverItem,

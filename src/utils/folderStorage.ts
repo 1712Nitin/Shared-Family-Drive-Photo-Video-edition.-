@@ -19,7 +19,8 @@ export function loadSavedFolders(): ConnectedFolder[] {
         (entry): entry is ConnectedFolder =>
           typeof entry?.id === 'string' &&
           typeof entry?.label === 'string' &&
-          typeof entry?.addedAt === 'string',
+          typeof entry?.addedAt === 'string' &&
+          (entry?.resourceKey === undefined || typeof entry?.resourceKey === 'string'),
       ),
     );
   } catch {

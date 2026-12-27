@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import type { ReactNode } from 'react';
 import type { ViewMode } from '../types/gallery';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface AppShellProps {
   activeView: ViewMode;
@@ -104,6 +105,8 @@ export function AppShell({
               <HelpCircle className="h-[18px] w-[18px] shrink-0" aria-hidden="true" />
               <span>Guide</span>
             </button>
+
+            <PWAInstallButton variant="sidebar" />
           </nav>
         </div>
 
@@ -143,6 +146,7 @@ export function AppShell({
           </button>
 
           <div className="flex items-center gap-1.5">
+            <PWAInstallButton variant="icon" />
             <button
               type="button"
               onClick={onOpenGuide}

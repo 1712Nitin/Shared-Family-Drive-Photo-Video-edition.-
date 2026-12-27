@@ -1,4 +1,5 @@
 import { InfoTip } from './InfoTip';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface SignedOutLandingProps {
   onSignIn: () => void;
@@ -131,6 +132,9 @@ export function SignedOutLanding({
             side="top"
             text="Uses read-only Google Drive permission inside your browser. Files can never be edited or deleted, and your session token stays in memory only."
           />
+        </div>
+        <div className="mt-5 empty:hidden">
+          <PWAInstallButton variant="link" />
         </div>
       </div>
     </main>

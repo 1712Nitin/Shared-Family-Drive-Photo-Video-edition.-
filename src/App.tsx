@@ -13,6 +13,7 @@ import { FolderManagerModal } from './components/FolderManagerModal';
 import { GalleryView } from './components/GalleryView';
 import { LightboxModal } from './components/LightboxModal';
 import { MembersView } from './components/MembersView';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { SetupGuideDrawer } from './components/SetupGuideDrawer';
 import { SignedOutLanding } from './components/SignedOutLanding';
 import { clearAccessToken, googleSignIn, initAuth, logout } from './services/auth';
@@ -426,6 +427,7 @@ export default function App() {
           onAuthExpired={handleAuthExpired}
         />
       )}
+      <OfflineIndicator />
     </>
   );
 }

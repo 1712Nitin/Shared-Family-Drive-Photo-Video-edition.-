@@ -1,4 +1,4 @@
-import { Check, Copy, FolderPlus, Loader2, LogOut, Trash2, X } from 'lucide-react';
+import { Check, Copy, ExternalLink, FolderPlus, Loader2, LogOut, Trash2, X } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
 import { DriveAuthError, listDriveFolderCandidates } from '../services/driveClient';
 import type { ConnectedFolder, FolderDiagnostic, SharedFolderCandidate } from '../types/gallery';
@@ -224,14 +224,26 @@ export function FolderManagerModal({
                           </p>
                         )}
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => onRemoveFolder(folder.id)}
-                        aria-label={`Disconnect ${folder.label}`}
-                        className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[#A1A1AA] transition-colors hover:bg-[#18181B] hover:text-red-300 cursor-pointer"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <a
+                          href={`https://drive.google.com/drive/folders/${encodeURIComponent(folder.id)}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          aria-label={`Open ${folder.label} in Google Drive to share`}
+                          title="Open in Google Drive to share"
+                          className="inline-flex h-8 w-8 items-center justify-center rounded-md text-[#A1A1AA] transition-colors hover:bg-[#18181B] hover:text-[#F2B705]"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => onRemoveFolder(folder.id)}
+                          aria-label={`Disconnect ${folder.label}`}
+                          className="inline-flex h-8 w-8 items-center justify-center rounded-md text-[#A1A1AA] transition-colors hover:bg-[#18181B] hover:text-red-300 cursor-pointer"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
                     </li>
                   );
                 })}
@@ -242,7 +254,14 @@ export function FolderManagerModal({
           {/* Pick from Drive */}
           <section className="border-t border-[#27272A]/80 pt-5">
             <div className="flex items-center justify-between gap-3">
-              <h3 className="text-xs font-semibold text-[#A1A1AA]">Browse Drive</h3>
+              <div className="flex items-center gap-1.5">
+                <h3 className="text-xs font-semibold text-[#A1A1AA]">Browse Drive</h3>
+                <InfoTip
+                  align="left"
+                  label="About sharing My Drive folders"
+                  text="Folders added from My Drive stay private to you until you share them with family Gmail accounts in Google Drive (click the link icon beside a connected folder)."
+                />
+              </div>
               <div className="flex items-center gap-0.5 rounded-md border border-[#27272A] bg-[#111113] p-0.5">
                 <button
                   type="button"

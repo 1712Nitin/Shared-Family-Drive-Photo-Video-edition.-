@@ -314,6 +314,14 @@ export async function indexConnectedFolders(
     } catch (err) {
       if (err instanceof DriveAuthError) throw err;
       if ((err as Error)?.name === 'AbortError') throw err;
+      if (err instanceof DriveRequestError && (err.status === 403 || err.status === 404)) {
+        const diag = diagnosticsMap.get(folder.id)!;
+        diag.error = 'Not shared with this Google account yet. Share it in Google Drive first.';
+        warnings.push(
+          `"${folder.label}" is not shared with your signed-in Google account. Ask the owner to share it in Google Drive.`,
+        );
+        continue;
+      }
       // Still attempt listing directly in case metadata fetch failed for a non-fatal reason.
       queue.push({
         folderId: folder.id,
